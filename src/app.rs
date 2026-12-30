@@ -42,6 +42,23 @@ fn parse_hotkey(s: &str) -> Option<HotKey> {
     HotKey::from_str(s.trim()).ok()
 }
 
+/// 同一帧里松键后还可能收到移动事件，interact_pos() 此时已是移动后的位置。
+/// 让 egui 判断是否为点击（排除拖动），用对应按键松开时的逻辑点做命中测试。
+fn reader_click_pos(input: &egui::InputState, button: egui::PointerButton) -> Option<Pos2> {
+    if !input.pointer.button_clicked(button) {
+        return None;
+    }
+    input.events.iter().rev().find_map(|event| match event {
+        egui::Event::PointerButton {
+            pos,
+            button: released,
+            pressed: false,
+            ..
+        } if *released == button => Some(*pos),
+        _ => None,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Win32 窗口直控：老板键事件由专用线程作为通道唯一消费者直接操作原生窗口。
 // 背景：eframe 只在 RedrawRequested 事件时运行帧，而 Windows 隐藏窗口收不到
@@ -1500,13 +1517,7 @@ impl ReaderApp {
 
                 // 左键点击：左/右 1/3 翻页；中间 1/3 为窗口拖动区，不做翻页
                 let click = if !self.menu_open && !self.toc_open {
-                    ctx.input(|i| {
-                        if i.pointer.primary_clicked() {
-                            i.pointer.interact_pos()
-                        } else {
-                            None
-                        }
-                    })
+                    ctx.input(|i| reader_click_pos(i, egui::PointerButton::Primary))
                 } else {
                     None
                 };
@@ -1526,13 +1537,7 @@ impl ReaderApp {
 
                 // 右键点击阅读区任意位置：开关设置菜单
                 let rclick = if !self.menu_open && !self.toc_open {
-                    ctx.input(|i| {
-                        if i.pointer.secondary_clicked() {
-                            i.pointer.interact_pos()
-                        } else {
-                            None
-                        }
-                    })
+                    ctx.input(|i| reader_click_pos(i, egui::PointerButton::Secondary))
                 } else {
                     None
                 };
@@ -2040,6 +2045,36 @@ impl ReaderApp {
             } else {
                 self.toast = None;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reader_click_pos;
+    use egui::{pos2, Context, Event, PointerButton, RawInput};
+
+    #[test]
+    fn reader_click_uses_release_position_before_next_move() {
+        let left = pos2(120.0, 200.0);
+        let right = pos2(480.0, 200.0);
+        for button in [PointerButton::Primary, PointerButton::Secondary] {
+            let at_left = |pressed| Event::PointerButton {
+                pos: left,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let ctx = Context::default();
+            ctx.begin_pass(RawInput {
+                events: vec![at_left(true), at_left(false), Event::PointerMoved(right)],
+                ..Default::default()
+            });
+            ctx.input(|i| {
+                assert_eq!(i.pointer.hover_pos(), Some(right));
+                assert_eq!(reader_click_pos(i, button), Some(left));
+            });
+            let _ = ctx.end_pass();
         }
     }
 }
