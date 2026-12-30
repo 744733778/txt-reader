@@ -42,6 +42,23 @@ fn parse_hotkey(s: &str) -> Option<HotKey> {
     HotKey::from_str(s.trim()).ok()
 }
 
+/// 同一帧里松键后还可能收到移动事件，interact_pos() 此时已是移动后的位置。
+/// 让 egui 判断是否为点击（排除拖动），用对应按键松开时的逻辑点做命中测试。
+fn reader_click_pos(input: &egui::InputState, button: egui::PointerButton) -> Option<Pos2> {
+    if !input.pointer.button_clicked(button) {
+        return None;
+    }
+    input.events.iter().rev().find_map(|event| match event {
+        egui::Event::PointerButton {
+            pos,
+            button: released,
+            pressed: false,
+            ..
+        } if *released == button => Some(*pos),
+        _ => None,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Win32 窗口直控：老板键事件由专用线程作为通道唯一消费者直接操作原生窗口。
 // 背景：eframe 只在 RedrawRequested 事件时运行帧，而 Windows 隐藏窗口收不到
@@ -95,6 +112,8 @@ mod win32 {
         ) -> i32;
         fn GetWindowThreadProcessId(h_wnd: isize, lpdw_process_id: *mut u32) -> u32;
         fn GetCursorPos(lp_point: *mut POINT) -> i32;
+        fn ScreenToClient(h_wnd: isize, lp_point: *mut POINT) -> i32;
+        fn InvalidateRect(h_wnd: isize, lp_rect: *const RECT, erase: i32) -> i32;
         fn GetWindowRect(h_wnd: isize, lp_rect: *mut RECT) -> i32;
         fn SetCursorPos(x: i32, y: i32) -> i32;
         fn PtInRect(lp_rect: *const RECT, pt: POINT) -> i32;
@@ -224,15 +243,17 @@ mod win32 {
                 // 可靠唤醒 UI 线程：WM_NULL 会被 winit 静默吞掉（不产生事件，
                 // eframe 不重绘、悬停聚焦不触发，表现为显示后需先单击才能用），
                 // WM_MOUSEMOVE 会让 winit 发出 CursorMoved -> eframe 运行 update()
-                // -> 悬停聚焦 + 重绘。用真实鼠标位置投递。
+                // -> 悬停聚焦 + 重绘。WM_MOUSEMOVE 要求客户区坐标，不能直接传
+                // GetCursorPos 的屏幕坐标。egui-winit 会自行换算为逻辑点。
                 let mut pt = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut pt);
-                PostMessageW(
-                    h,
-                    WM_MOUSEMOVE,
-                    0,
-                    ((((pt.y as i32) & 0xFFFF) << 16) | ((pt.x as i32) & 0xFFFF)) as isize,
-                );
+                if GetCursorPos(&mut pt) != 0 && ScreenToClient(h, &mut pt) != 0 {
+                    // 光标可能在窗口左侧或上方，保留两个有符号坐标的低 16 位。
+                    let coords = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF);
+                    PostMessageW(h, WM_MOUSEMOVE, 0, coords as isize);
+                } else {
+                    // 取点失败时只请求重绘，避免把错误的位置送入下一次点击。
+                    InvalidateRect(h, std::ptr::null(), 0);
+                }
                 crate::log::app_log(&format!(
                     "boss show: vis={} fg={}",
                     IsWindowVisible(h),
@@ -1496,13 +1517,7 @@ impl ReaderApp {
 
                 // 左键点击：左/右 1/3 翻页；中间 1/3 为窗口拖动区，不做翻页
                 let click = if !self.menu_open && !self.toc_open {
-                    ctx.input(|i| {
-                        if i.pointer.primary_clicked() {
-                            i.pointer.interact_pos()
-                        } else {
-                            None
-                        }
-                    })
+                    ctx.input(|i| reader_click_pos(i, egui::PointerButton::Primary))
                 } else {
                     None
                 };
@@ -1522,13 +1537,7 @@ impl ReaderApp {
 
                 // 右键点击阅读区任意位置：开关设置菜单
                 let rclick = if !self.menu_open && !self.toc_open {
-                    ctx.input(|i| {
-                        if i.pointer.secondary_clicked() {
-                            i.pointer.interact_pos()
-                        } else {
-                            None
-                        }
-                    })
+                    ctx.input(|i| reader_click_pos(i, egui::PointerButton::Secondary))
                 } else {
                     None
                 };
@@ -2036,6 +2045,36 @@ impl ReaderApp {
             } else {
                 self.toast = None;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reader_click_pos;
+    use egui::{pos2, Context, Event, PointerButton, RawInput};
+
+    #[test]
+    fn reader_click_uses_release_position_before_next_move() {
+        let left = pos2(120.0, 200.0);
+        let right = pos2(480.0, 200.0);
+        for button in [PointerButton::Primary, PointerButton::Secondary] {
+            let at_left = |pressed| Event::PointerButton {
+                pos: left,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let ctx = Context::default();
+            ctx.begin_pass(RawInput {
+                events: vec![at_left(true), at_left(false), Event::PointerMoved(right)],
+                ..Default::default()
+            });
+            ctx.input(|i| {
+                assert_eq!(i.pointer.hover_pos(), Some(right));
+                assert_eq!(reader_click_pos(i, button), Some(left));
+            });
+            let _ = ctx.end_pass();
         }
     }
 }
